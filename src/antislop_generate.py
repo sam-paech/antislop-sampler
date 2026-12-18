@@ -485,62 +485,87 @@ class AntiSlopSampler:
 
 
     def _filter_probs(
-        self, 
-        probs: torch.FloatTensor, 
-        top_k: int, 
-        top_p: float, 
-        min_p: float, 
-        repetition_penalty: float = 1.0, 
-        presence_penalty: float = 0.0, 
+        self,
+        probs: torch.FloatTensor,
+        top_k: int,
+        top_p: float,
+        min_p: float,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
         frequency_penalty: float = 0.0,
         generated_tokens: List[int] = None,
-        no_repeat_ngram_size: int = 1
+        no_repeat_ngram_size: int = 0
     ) -> torch.FloatTensor:
         # Make a copy of the probabilities to ensure we do not modify the original tensor
-        probs = probs.clone()
+        probs = probs.clone().clamp_min(0.0)
+        valid_mask = probs > 0
 
-        # Apply repetition penalty
-        if repetition_penalty != 1.0 and generated_tokens is not None:
-            for token in set(generated_tokens):
-                probs[:, token] /= repetition_penalty
+        # Apply repetition, presence, and frequency penalties in log-probability space
+        # so probabilities stay strictly non-negative and properly normalized.
+        has_penalties = (
+            generated_tokens is not None
+            and len(generated_tokens) > 0
+            and (repetition_penalty != 1.0 or presence_penalty != 0.0 or frequency_penalty != 0.0)
+        )
+        if has_penalties:
+            log_probs = torch.where(
+                valid_mask,
+                torch.log(probs.clamp_min(1e-30)),
+                torch.full_like(probs, float("-inf")),
+            )
+            token_counts = {}
+            for tok in generated_tokens:
+                token_counts[tok] = token_counts.get(tok, 0) + 1
 
-        # Apply presence penalty
-        if presence_penalty != 0.0 and generated_tokens is not None:
-            for token in set(generated_tokens):
-                probs[:, token] -= presence_penalty
-
-        # Apply frequency penalty
-        if frequency_penalty != 0.0 and generated_tokens is not None:
-            token_counts = {token: generated_tokens.count(token) for token in set(generated_tokens)}
             for token, count in token_counts.items():
-                probs[:, token] -= frequency_penalty * count
+                if repetition_penalty != 1.0:
+                    lp = log_probs[:, token]
+                    log_probs[:, token] = torch.where(
+                        lp < 0, lp * repetition_penalty, lp / repetition_penalty
+                    )
+                if presence_penalty != 0.0:
+                    log_probs[:, token] = log_probs[:, token] - presence_penalty
+                if frequency_penalty != 0.0:
+                    log_probs[:, token] = log_probs[:, token] - frequency_penalty * count
 
-        # Apply no repeat ngram penalty
+            probs = torch.softmax(log_probs, dim=-1)
+            probs = torch.where(valid_mask, probs, torch.zeros_like(probs))
+
+        # Apply no-repeat n-gram blocking only for n-grams matching the current prefix
         if no_repeat_ngram_size > 0 and generated_tokens is not None:
-            ngram_set = set()
-            for i in range(len(generated_tokens) - no_repeat_ngram_size + 1):
-                ngram = tuple(generated_tokens[i:i + no_repeat_ngram_size])
-                ngram_set.add(ngram)
-            for ngram in ngram_set:
-                if len(ngram) == no_repeat_ngram_size:
-                    probs[:, ngram[-1]] = 0
+            if no_repeat_ngram_size == 1:
+                for token in set(generated_tokens):
+                    probs[:, token] = 0.0
+            elif len(generated_tokens) >= no_repeat_ngram_size:
+                prefix = tuple(generated_tokens[-(no_repeat_ngram_size - 1):])
+                for i in range(len(generated_tokens) - no_repeat_ngram_size + 1):
+                    if tuple(generated_tokens[i:i + no_repeat_ngram_size - 1]) == prefix:
+                        probs[:, generated_tokens[i + no_repeat_ngram_size - 1]] = 0.0
+
+        # Renormalize before truncation filters so thresholds operate on a valid simplex
+        prob_sum = probs.sum(dim=-1, keepdim=True)
+        probs = torch.where(prob_sum > 0, probs / prob_sum.clamp_min(1e-30), probs)
 
         # Apply min_p filtering
-        if min_p is not None:
-            top_prob, _ = torch.max(probs, dim=-1)
+        if min_p is not None and min_p > 0.0:
+            top_prob, _ = torch.max(probs, dim=-1, keepdim=True)
             scaled_min_p = min_p * top_prob
-            probs = torch.where(probs < scaled_min_p, 0, probs)
+            probs = torch.where(probs < scaled_min_p, torch.zeros_like(probs), probs)
 
         # Apply top_k filtering
         if top_k is not None and top_k > 0:
             top_k = min(top_k, probs.size(-1))
-            top_k_probs, _ = torch.topk(probs, top_k)
+            top_k_probs, _ = torch.topk(probs, top_k, dim=-1)
             min_top_k = top_k_probs[:, -1].unsqueeze(-1)
-            probs = torch.where(probs < min_top_k, 0, probs)
+            probs = torch.where(probs < min_top_k, torch.zeros_like(probs), probs)
+
+        # Renormalize before top_p so cumulative mass is measured on the surviving distribution
+        prob_sum = probs.sum(dim=-1, keepdim=True)
+        probs = torch.where(prob_sum > 0, probs / prob_sum.clamp_min(1e-30), probs)
 
         # Apply top_p filtering
         if top_p is not None and top_p < 1.0:
-            sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+            sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
             cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
 
             sorted_indices_to_remove = cumulative_probs > top_p
@@ -549,7 +574,11 @@ class AntiSlopSampler:
             indices_to_remove = sorted_indices_to_remove.scatter(
                 dim=1, index=sorted_indices, src=sorted_indices_to_remove
             )
-            probs = probs.masked_fill(indices_to_remove, 0)
+            probs = probs.masked_fill(indices_to_remove, 0.0)
+
+        # Final renormalization for torch.multinomial stability
+        prob_sum = probs.sum(dim=-1, keepdim=True)
+        probs = torch.where(prob_sum > 0, probs / prob_sum.clamp_min(1e-30), probs)
 
         return probs
 
